@@ -1,0 +1,668 @@
+import hashlib
+import json
+import os
+import time
+import tkinter as tk
+from tkinter import ttk, messagebox, filedialog, simpledialog
+
+
+# ============================================================
+# Acornix — константы
+# ============================================================
+
+CHAIN_NAME = "Acornix"
+CHAIN_VERSION = "0.1.0"
+TICKER = "ACX"
+DEFAULT_PORT = 5000
+DEFAULT_DIFFICULTY = 4
+
+
+# ============================================================
+# Ed25519 (чистая реализация)
+# ============================================================
+
+_P = 2**255 - 19
+_L = 2**252 + 27742317777372353535851937790883648493
+_D = (-121665 * pow(121666, _P - 2, _P)) % _P
+_I = pow(2, (_P - 1) // 4, _P)
+
+
+def _xrecover(y):
+    xx = (y * y - 1) * pow(_D * y * y + 1, _P - 2, _P)
+    x = pow(xx, (_P + 3) // 8, _P)
+    if (x * x - xx) % _P != 0:
+        x = (x * _I) % _P
+    if x % 2 != 0:
+        x = _P - x
+    return x
+
+
+_BY = 4 * pow(5, _P - 2, _P) % _P
+_BX = _xrecover(_BY)
+_B = (_BX % _P, _BY % _P)
+
+
+def _edwards_add(P, Q):
+    x1, y1 = P
+    x2, y2 = Q
+    x3 = (x1 * y2 + x2 * y1) * pow(1 + _D * x1 * x2 * y1 * y2, _P - 2, _P)
+    y3 = (y1 * y2 + x1 * x2) * pow(1 - _D * x1 * x2 * y1 * y2, _P - 2, _P)
+    return (x3 % _P, y3 % _P)
+
+
+def _scalarmult(P, e):
+    if e == 0:
+        return (0, 1)
+    Q = _scalarmult(P, e // 2)
+    Q = _edwards_add(Q, Q)
+    if e & 1:
+        Q = _edwards_add(Q, P)
+    return Q
+
+
+def _encodepoint(P):
+    x, y = P
+    bits = [(y >> i) & 1 for i in range(255)] + [x & 1]
+    return bytes(sum(bits[i * 8 + j] << j for j in range(8)) for i in range(32))
+
+
+def _clamp(d):
+    d &= (1 << 254) - 8
+    d |= (1 << 254)
+    return d
+
+
+def _H(m):
+    return hashlib.sha512(m).digest()
+
+
+def ed25519_publickey(seed: bytes) -> bytes:
+    h = _H(seed)
+    a = _clamp(int.from_bytes(h[:32], "little"))
+    return _encodepoint(_scalarmult(_B, a))
+
+
+def ed25519_sign(seed: bytes, msg: bytes) -> bytes:
+    h = _H(seed)
+    a = _clamp(int.from_bytes(h[:32], "little"))
+    prefix = h[32:]
+    A = _encodepoint(_scalarmult(_B, a))
+    r = int.from_bytes(_H(prefix + msg), "little") % _L
+    R = _scalarmult(_B, r)
+    R_enc = _encodepoint(R)
+    k = int.from_bytes(_H(R_enc + A + msg), "little") % _L
+    S = (r + k * a) % _L
+    return R_enc + S.to_bytes(32, "little")
+
+
+def ed25519_verify(pubkey: bytes, msg: bytes, signature: bytes) -> bool:
+    if len(pubkey) != 32 or len(signature) != 64:
+        return False
+    try:
+        R_enc = signature[:32]
+        S = int.from_bytes(signature[32:], "little")
+        if S >= _L:
+            return False
+        y = int.from_bytes(R_enc, "little") & ((1 << 255) - 1)
+        sign_bit = R_enc[31] >> 7
+        x = _xrecover(y)
+        if x & 1 != sign_bit:
+            x = _P - x
+        R = (x, y)
+        yA = int.from_bytes(pubkey, "little") & ((1 << 255) - 1)
+        sign_bitA = pubkey[31] >> 7
+        xA = _xrecover(yA)
+        if xA & 1 != sign_bitA:
+            xA = _P - xA
+        A = (xA, yA)
+        k = int.from_bytes(_H(R_enc + pubkey + msg), "little") % _L
+        return _scalarmult(_B, S) == _edwards_add(R, _scalarmult(A, k))
+    except Exception:
+        return False
+
+
+# ============================================================
+# Транзакции, блоки, блокчейн
+# ============================================================
+
+class Transaction:
+    def __init__(self, sender, recipient, amount, nonce, signature=None, pubkey=None):
+        self.sender = sender
+        self.recipient = recipient
+        self.amount = amount
+        self.nonce = nonce
+        self.signature = signature
+        self.pubkey = pubkey
+
+    def to_dict(self, include_sig=True):
+        d = {
+            "sender": self.sender,
+            "recipient": self.recipient,
+            "amount": self.amount,
+            "nonce": self.nonce,
+        }
+        if include_sig:
+            d["signature"] = self.signature
+            d["pubkey"] = self.pubkey
+        return d
+
+    @staticmethod
+    def from_dict(d):
+        return Transaction(
+            d["sender"], d["recipient"], d["amount"], d["nonce"],
+            d.get("signature"), d.get("pubkey")
+        )
+
+    def signing_payload(self) -> bytes:
+        return json.dumps(self.to_dict(include_sig=False), sort_keys=True).encode()
+
+    def verify(self) -> bool:
+        if self.sender == "network":
+            return self.signature is None and self.pubkey is None
+        if not self.signature or not self.pubkey:
+            return False
+        try:
+            pub = bytes.fromhex(self.pubkey)
+            sig = bytes.fromhex(self.signature)
+        except ValueError:
+            return False
+        if self.sender != self.pubkey:
+            return False
+        return ed25519_verify(pub, self.signing_payload(), sig)
+
+
+class Block:
+    def __init__(self, index, transactions, previous_hash, difficulty, timestamp=None):
+        self.index = index
+        self.timestamp = timestamp or time.time()
+        self.transactions = transactions
+        self.previous_hash = previous_hash
+        self.difficulty = difficulty
+        self.nonce = 0
+        self.hash = self.calculate_hash()
+
+    def calculate_hash(self):
+        block_string = json.dumps(
+            {
+                "index": self.index,
+                "timestamp": self.timestamp,
+                "transactions": [tx.to_dict() for tx in self.transactions],
+                "previous_hash": self.previous_hash,
+                "difficulty": self.difficulty,
+                "nonce": self.nonce,
+            },
+            sort_keys=True,
+        )
+        return hashlib.sha256(block_string.encode()).hexdigest()
+
+    def mine(self, difficulty):
+        self.difficulty = difficulty
+        target = "0" * difficulty
+        while not self.hash.startswith(target):
+            self.nonce += 1
+            self.hash = self.calculate_hash()
+
+    def to_dict(self):
+        return {
+            "index": self.index,
+            "timestamp": self.timestamp,
+            "transactions": [tx.to_dict() for tx in self.transactions],
+            "previous_hash": self.previous_hash,
+            "difficulty": self.difficulty,
+            "nonce": self.nonce,
+            "hash": self.hash,
+        }
+
+    @staticmethod
+    def from_dict(d):
+        b = Block(
+            d["index"],
+            [Transaction.from_dict(t) for t in d["transactions"]],
+            d["previous_hash"],
+            d["difficulty"],
+            d["timestamp"],
+        )
+        b.nonce = d["nonce"]
+        b.hash = d["hash"]
+        return b
+
+
+class Blockchain:
+    def __init__(self, difficulty=4, mining_reward=1):
+        self.name = CHAIN_NAME
+        self.version = CHAIN_VERSION
+        self.difficulty = difficulty
+        self.mining_reward = mining_reward
+        self.pending = []
+        self.balances = {}
+        self.nonces = {}
+        self.chain = [self._genesis()]
+
+    def _genesis(self):
+        return Block(0, [], "0", self.difficulty, timestamp=0)
+
+    def balance(self, address):
+        return self.balances.get(address, 0)
+
+    def _apply_block(self, block):
+        for tx in block.transactions:
+            if tx.sender != "network":
+                self.balances[tx.sender] = self.balances.get(tx.sender, 0) - tx.amount
+                self.nonces[tx.sender] = tx.nonce
+            self.balances[tx.recipient] = self.balances.get(tx.recipient, 0) + tx.amount
+
+    def add_transaction(self, tx: Transaction):
+        if not tx.verify():
+            raise ValueError("Неверная подпись транзакции")
+        if tx.amount <= 0:
+            raise ValueError("Сумма должна быть положительной")
+        if tx.sender == "network":
+            raise ValueError("Транзакции сети добавляются только при майнинге")
+        expected_nonce = self.nonces.get(tx.sender, 0) + 1
+        pending_nonces = [t.nonce for t in self.pending if t.sender == tx.sender]
+        if pending_nonces:
+            expected_nonce = max(expected_nonce, max(pending_nonces) + 1)
+        if tx.nonce != expected_nonce:
+            raise ValueError(f"Неверный nonce: ожидался {expected_nonce}, получен {tx.nonce}")
+        spent = sum(t.amount for t in self.pending if t.sender == tx.sender)
+        if self.balance(tx.sender) - spent < tx.amount:
+            raise ValueError("Недостаточно средств")
+        self.pending.append(tx)
+
+    def mine_pending(self, miner_address):
+        txs = list(self.pending)
+        txs.append(Transaction("network", miner_address, self.mining_reward, 0))
+        block = Block(len(self.chain), txs, self.chain[-1].hash, self.difficulty)
+        block.mine(self.difficulty)
+        self._apply_block(block)
+        self.chain.append(block)
+        self.pending = []
+        return block
+
+    def is_valid(self, chain=None):
+        chain = chain or self.chain
+        balances = {}
+        nonces = {}
+        for i, block in enumerate(chain):
+            if i > 0:
+                prev = chain[i - 1]
+                if block.previous_hash != prev.hash:
+                    return False
+                if block.hash != block.calculate_hash():
+                    return False
+                if not block.hash.startswith("0" * block.difficulty):
+                    return False
+            for tx in block.transactions:
+                if not tx.verify():
+                    return False
+                if tx.sender != "network":
+                    expected = nonces.get(tx.sender, 0) + 1
+                    if tx.nonce != expected:
+                        return False
+                    nonces[tx.sender] = tx.nonce
+                    if balances.get(tx.sender, 0) < tx.amount:
+                        return False
+                    balances[tx.sender] = balances.get(tx.sender, 0) - tx.amount
+                balances[tx.recipient] = balances.get(tx.recipient, 0) + tx.amount
+        return True
+
+    def to_dict(self):
+        return {
+            "name": self.name,
+            "version": self.version,
+            "difficulty": self.difficulty,
+            "mining_reward": self.mining_reward,
+            "chain": [b.to_dict() for b in self.chain],
+        }
+
+    @staticmethod
+    def from_dict(d):
+        bc = Blockchain(d.get("difficulty", 4), d.get("mining_reward", 1))
+        bc.name = d.get("name", CHAIN_NAME)
+        bc.version = d.get("version", CHAIN_VERSION)
+        bc.chain = [Block.from_dict(b) for b in d["chain"]]
+        bc.balances = {}
+        bc.nonces = {}
+        for b in bc.chain:
+            bc._apply_block(b)
+        return bc
+
+
+# ============================================================
+# Кошельки
+# ============================================================
+
+class Wallet:
+    def __init__(self, name, seed_hex):
+        self.name = name
+        self.seed = bytes.fromhex(seed_hex)
+        self.pubkey = ed25519_publickey(self.seed).hex()
+
+    def sign(self, tx: Transaction):
+        tx.pubkey = self.pubkey
+        tx.signature = ed25519_sign(self.seed, tx.signing_payload()).hex()
+        return tx
+
+    def to_dict(self):
+        return {"name": self.name, "seed": self.seed.hex()}
+
+    @staticmethod
+    def from_dict(d):
+        return Wallet(d["name"], d["seed"])
+
+    @staticmethod
+    def new(name):
+        return Wallet(name, os.urandom(32).hex())
+
+
+class WalletStore:
+    FILE = "wallets.json"
+
+    def __init__(self, path=FILE):
+        self.path = path
+        self.wallets = {}
+        self.load()
+
+    def load(self):
+        if os.path.exists(self.path):
+            with open(self.path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            for name, d in data.items():
+                self.wallets[name] = Wallet.from_dict(d)
+
+    def save(self):
+        data = {name: w.to_dict() for name, w in self.wallets.items()}
+        with open(self.path, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+
+    def create(self, name):
+        if name in self.wallets:
+            raise ValueError(f"Кошелёк '{name}' уже существует")
+        w = Wallet.new(name)
+        self.wallets[name] = w
+        self.save()
+        return w
+
+    def get(self, name):
+        if name not in self.wallets:
+            raise ValueError(f"Кошелёк '{name}' не найден")
+        return self.wallets[name]
+
+    def list_names(self):
+        return sorted(self.wallets.keys())
+
+
+# ============================================================
+# GUI
+# ============================================================
+
+class AcornixGUI:
+    def __init__(self, root):
+        self.root = root
+        self.root.title(f"{CHAIN_NAME} v{CHAIN_VERSION}")
+        self.root.geometry("980x640")
+
+        self.port = DEFAULT_PORT
+        self.difficulty = DEFAULT_DIFFICULTY
+        self.bc = Blockchain(difficulty=self.difficulty)
+        self.store = WalletStore()
+        self.chain_file = f"chain_{self.port}.json"
+
+        self.current_user = None  # имя активного пользователя
+
+        self.build_ui()
+        self.load_chain()
+        self.refresh_all()
+
+    def load_chain(self):
+        if os.path.exists(self.chain_file):
+            try:
+                with open(self.chain_file, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                bc = Blockchain.from_dict(data)
+                if bc.is_valid():
+                    self.bc = bc
+                    self.log(f"Цепочка загружена: {len(bc.chain)} блоков")
+            except Exception as e:
+                self.log(f"Ошибка загрузки цепочки: {e}")
+
+    def save_chain(self):
+        with open(self.chain_file, "w", encoding="utf-8") as f:
+            json.dump(self.bc.to_dict(), f, indent=2, ensure_ascii=False)
+
+    def build_ui(self):
+        # Верхняя панель: выбор активного пользователя
+        user_frame = ttk.Frame(self.root, padding=10)
+        user_frame.pack(fill="x")
+
+        ttk.Label(user_frame, text="Активный пользователь:").pack(side="left")
+        self.user_combo = ttk.Combobox(user_frame, state="readonly", width=25)
+        self.user_combo.pack(side="left", padx=8)
+        self.user_combo.bind("<<ComboboxSelected>>", self.on_user_change)
+
+        self.balance_label = ttk.Label(user_frame, text="Баланс: —", font=("Segoe UI", 11, "bold"))
+        self.balance_label.pack(side="left", padx=20)
+
+        # Кнопки действий
+        top = ttk.Frame(self.root, padding=10)
+        top.pack(fill="x")
+
+        ttk.Button(top, text="Создать пользователя", command=self.create_wallet).pack(side="left", padx=4)
+        ttk.Button(top, text="Майнить", command=self.mine).pack(side="left", padx=4)
+        ttk.Button(top, text="Перевести", command=self.transfer).pack(side="left", padx=4)
+        ttk.Button(top, text="Проверить целостность", command=self.check_valid).pack(side="left", padx=4)
+        ttk.Button(top, text="Экспорт", command=self.export_chain).pack(side="left", padx=4)
+        ttk.Button(top, text="Импорт", command=self.import_chain).pack(side="left", padx=4)
+
+        mid = ttk.Frame(self.root, padding=10)
+        mid.pack(fill="both", expand=True)
+
+        ttk.Label(mid, text="Все пользователи и балансы").pack(anchor="w")
+        self.wallet_list = tk.Listbox(mid, height=10)
+        self.wallet_list.pack(fill="x", pady=5)
+
+        ttk.Label(mid, text="Лог").pack(anchor="w", pady=(10, 0))
+        self.log_text = tk.Text(mid, height=15, state="disabled")
+        self.log_text.pack(fill="both", expand=True, pady=5)
+
+    def log(self, msg):
+        if not hasattr(self, "log_text"):
+            print(msg)
+            return
+        self.log_text.configure(state="normal")
+        self.log_text.insert("end", msg + "\n")
+        self.log_text.see("end")
+        self.log_text.configure(state="disabled")
+
+    def refresh_all(self):
+        names = self.store.list_names()
+        # обновляем выпадающий список
+        self.user_combo["values"] = names
+        if names:
+            if self.current_user not in names:
+                self.current_user = names[0]
+            self.user_combo.set(self.current_user)
+        else:
+            self.current_user = None
+            self.user_combo.set("")
+
+        # обновляем баланс
+        if self.current_user:
+            w = self.store.get(self.current_user)
+            bal = self.bc.balance(w.pubkey)
+            self.balance_label.config(text=f"Баланс: {bal} {TICKER}")
+        else:
+            self.balance_label.config(text="Баланс: —")
+
+        # обновляем список всех пользователей
+        self.wallet_list.delete(0, "end")
+        for n in names:
+            w = self.store.get(n)
+            bal = self.bc.balance(w.pubkey)
+            marker = "  ← активный" if n == self.current_user else ""
+            self.wallet_list.insert("end", f"{n:20s} | {w.pubkey[:16]}... | {bal} {TICKER}{marker}")
+
+    def on_user_change(self, event=None):
+        self.current_user = self.user_combo.get()
+        self.refresh_all()
+
+    def create_wallet(self):
+        name = simpledialog.askstring("Новый пользователь", "Введите имя пользователя:", parent=self.root)
+        if not name:
+            return
+        name = name.strip()
+        try:
+            w = self.store.create(name)
+            self.log(f"✅ Создан пользователь '{w.name}'.")
+            self.log(f"   Адрес:  {w.pubkey}")
+            self.log(f"   Секрет: {w.seed.hex()}  (никому не показывай!)")
+            self.current_user = w.name
+            self.refresh_all()
+        except ValueError as e:
+            messagebox.showerror("Ошибка", str(e))
+
+    def mine(self):
+        names = self.store.list_names()
+        if not names:
+            messagebox.showinfo("Нет пользователей", "Сначала создайте пользователя.")
+            return
+        # майним на активного пользователя
+        if not self.current_user:
+            messagebox.showinfo("Нет активного", "Выберите пользователя.")
+            return
+        miner = self.store.get(self.current_user)
+        self.log(f"⛏ Майнинг для '{miner.name}'...")
+        block = self.bc.mine_pending(miner.pubkey)
+        self.save_chain()
+        self.log(f"✅ Блок #{block.index} добыт, хеш={block.hash[:20]}...")
+        self.log(f"   Награда: {self.bc.mining_reward} {TICKER} → {miner.name}")
+        self.refresh_all()
+
+    def transfer(self):
+        names = self.store.list_names()
+        if not names:
+            messagebox.showinfo("Нет пользователей", "Сначала создайте пользователя.")
+            return
+        if not self.current_user:
+            messagebox.showinfo("Нет активного", "Выберите отправителя.")
+            return
+
+        sender = self.store.get(self.current_user)
+
+        # Получатель: выбираем из списка или вводим адрес
+        other_names = [n for n in names if n != sender.name]
+        prompt = "Кому? Введите имя пользователя из списка или адрес (64 hex):\n"
+        if other_names:
+            prompt += ", ".join(other_names)
+        recipient_input = simpledialog.askstring(
+            "Перевод",
+            prompt,
+            parent=self.root
+        )
+        if not recipient_input:
+            return
+        recipient_input = recipient_input.strip()
+
+        if recipient_input in names:
+            recipient_addr = self.store.get(recipient_input).pubkey
+            recipient_label = f"{recipient_input} ({recipient_addr[:16]}...)"
+        else:
+            recipient_addr = recipient_input
+            recipient_label = f"{recipient_addr[:16]}..."
+            if len(recipient_addr) != 64:
+                if not messagebox.askyesno(
+                    "Проверка адреса",
+                    "Адрес не похож на 64-символьный hex.\nВсё равно продолжить?"
+                ):
+                    return
+
+        amount = simpledialog.askinteger(
+            "Перевод",
+            f"Сумма ({TICKER}):",
+            parent=self.root,
+            minvalue=1
+        )
+        if not amount:
+            return
+
+        nonce = self.bc.nonces.get(sender.pubkey, 0) + 1
+        pending = [t.nonce for t in self.bc.pending if t.sender == sender.pubkey]
+        if pending:
+            nonce = max(nonce, max(pending) + 1)
+
+        tx = Transaction(sender.pubkey, recipient_addr, amount, nonce)
+        sender.sign(tx)
+        try:
+            self.bc.add_transaction(tx)
+            self.save_chain()
+            self.log(f"✅ Транзакция в очереди (nonce={nonce}).")
+            self.log(f"   От: {sender.name} ({sender.pubkey[:16]}...)")
+            self.log(f"   Кому: {recipient_label}")
+            self.log(f"   Сумма: {amount} {TICKER}")
+            self.log("   Нажмите «Майнить», чтобы закрепить перевод.")
+        except ValueError as e:
+            messagebox.showerror("Ошибка", str(e))
+
+    def check_valid(self):
+        ok = self.bc.is_valid()
+        if ok:
+            messagebox.showinfo("Проверка", "✅ Цепочка валидна.")
+            self.log("✅ Цепочка валидна.")
+        else:
+            messagebox.showwarning("Проверка", "❌ Цепочка НЕ валидна!")
+            self.log("❌ Цепочка НЕ валидна!")
+
+    def export_chain(self):
+        path = filedialog.asksaveasfilename(
+            defaultextension=".json",
+            initialfile="acornix_chain.json",
+            filetypes=[("JSON", "*.json")],
+        )
+        if not path:
+            return
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(self.bc.to_dict(), f, indent=2, ensure_ascii=False)
+            self.log(f"✅ Цепочка экспортирована в {path}")
+            messagebox.showinfo("Экспорт", f"Сохранено:\n{path}")
+        except Exception as e:
+            messagebox.showerror("Ошибка", str(e))
+
+    def import_chain(self):
+        path = filedialog.askopenfilename(filetypes=[("JSON", "*.json")])
+        if not path:
+            return
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if data.get("name") != self.bc.name:
+                messagebox.showerror("Ошибка", f"Это не сеть {self.bc.name}.")
+                return
+            other = Blockchain.from_dict(data)
+            if not other.is_valid():
+                messagebox.showerror("Ошибка", "Цепочка невалидна.")
+                return
+            if len(other.chain) <= len(self.bc.chain):
+                messagebox.showinfo("Импорт", "Импортированная цепочка не длиннее текущей.")
+                return
+            self.bc = other
+            self.save_chain()
+            self.log(f"✅ Цепочка импортирована: {len(other.chain)} блоков.")
+            self.refresh_all()
+            messagebox.showinfo("Импорт", "Цепочка успешно импортирована.")
+        except Exception as e:
+            messagebox.showerror("Ошибка", str(e))
+
+
+# ============================================================
+# Запуск
+# ============================================================
+
+def main():
+    root = tk.Tk()
+    app = AcornixGUI(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
